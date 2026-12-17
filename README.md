@@ -1,6 +1,12 @@
 <div align="center">
   <img src="src/SnapEdge.App/Assets/SnapEdge.svg" width="104" alt="SnapEdge 标志" />
   <h1>SnapEdge</h1>
+
+<a name="project-top"></a>
+
+<p align="center"><img src=".github/readme-banner.svg" width="100%" alt="Windows / Capture — One tap to capture"></p>
+
+<p align="center"><a href="#guide-3">下载与安装</a> &nbsp; · &nbsp; <a href="#guide-4">使用说明</a> &nbsp; · &nbsp; <a href="#guide-2">软件截图与演示</a></p>
   <p>为 Windows 掌机、触摸屏设备与 GalGame / 视觉小说玩家设计的轻量级原生悬浮截图工具</p>
   <p><strong>轻触悬浮按钮，立即截取并保存当前游戏窗口。</strong></p>
   <p>
@@ -25,9 +31,13 @@ SnapEdge 把截图按钮常驻在屏幕边缘。玩 GalGame 或视觉小说时�
 
 已在联想拯救者 Windows 掌机上验证触摸操作，并在游戏全屏状态及开启 Magpie 的环境中验证截图。以上是特定设备与使用环境的实测结果，不代表所有游戏、独占全屏模式、显卡驱动或缩放方案都兼容。
 
+<a name="guide-2"></a>
+
 ## 软件截图与演示
 
 仓库目前没有可用的软件界面截图或 GIF，因此暂不展示截图；后续可在此补充真实运行画面。
+
+<a name="guide-3"></a>
 
 ## 下载与安装
 
@@ -42,6 +52,8 @@ SnapEdge 把截图按钮常驻在屏幕边缘。玩 GalGame 或视觉小说时�
 | 安装与权限 | 无需安装程序；下载 EXE 后即可运行。应用以当前用户权限启动，不要求管理员权限 |
 
 首次运行前，如果设备尚未安装 .NET 10 Windows Desktop Runtime，请先从 Microsoft 下载页安装对应的 **Windows Desktop Runtime x64**，再运行 `SnapEdge.exe`。GitHub Release 附件中只有一个 EXE，但这不代表它内置了运行时。
+
+<a name="guide-4"></a>
 
 ## 使用说明
 
@@ -128,3 +140,7 @@ scripts/                    Windows x64 发布脚本
 ## 开源协议
 
 SnapEdge 使用 [Mozilla Public License 2.0（MPL-2.0）](LICENSE)。
+
+---
+
+<p align="center"><a href="https://github.com/100pangci">100pangci</a> &nbsp; · &nbsp; <a href="#project-top">↑ SnapEdge</a></p>
