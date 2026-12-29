@@ -5,16 +5,18 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 using SnapEdge.App.Interop;
 using SnapEdge.App.Services;
+using SnapEdge.Core;
 
 namespace SnapEdge.App.Windows;
 
 public partial class FloatingButtonWindow : Window
 {
-    private const double DragThresholdDip = 8;
-    private readonly AppSettings _settings;
-    private readonly SettingsService _settingsService;
-    private readonly Func<Task> _capture;
-    private readonly Action _openSettings;
+    private AppSettings _settings;
+    private GameProfile? _profile;
+    private readonly Func<bool, GameProfile?> _pressScope;
+    private readonly Action<GameProfile?, AppSettings> _savePosition;
+    private readonly Action _refresh;
+    private readonly PressGesture _gesture;
     private readonly DispatcherTimer _longPressTimer;
     private readonly DispatcherTimer _autoHideTimer;
     private readonly DispatcherTimer _topmostTimer;
@@ -23,10 +25,10 @@ public partial class FloatingButtonWindow : Window
     private NativeMethods.NativePoint _pressScreenPoint;
     private NativeMethods.NativeRect _pressWindowRect;
     private int? _touchId;
-    private bool _pressed;
-    private bool _dragging;
-    private bool _longPressTriggered;
-    private bool _isTouchPress;
+    private int _nativePointerId;
+    private bool _pressed => _gesture.Active;
+    private bool _dragging => _gesture.Dragging;
+    private bool _revealing;
     private bool _releasingMouseCapture;
     private bool _releasingTouchCapture;
     private bool _isTucked;
@@ -36,16 +38,18 @@ public partial class FloatingButtonWindow : Window
     private NativeMethods.NativeRect _snapStartRect;
     private NativeMethods.NativePoint _snapEndPoint;
 
-    public FloatingButtonWindow(AppSettings settings, SettingsService settingsService, Func<Task> capture, Action openSettings)
+    public FloatingButtonWindow(AppSettings settings, Func<bool, GameProfile?> pressScope, Action<GameProfile?, AppSettings> savePosition,
+        Func<CaptureInput, Candidate> capture, Action openSettings, Action refresh)
     {
         InitializeComponent();
         _settings = settings;
-        _settingsService = settingsService;
-        _capture = capture;
-        _openSettings = openSettings;
+        _pressScope = pressScope;
+        _savePosition = savePosition;
+        _refresh = refresh;
+        _gesture = new(capture, openSettings);
         _longPressTimer = new DispatcherTimer(DispatcherPriority.Input)
         {
-            Interval = TimeSpan.FromMilliseconds(500),
+            Interval = TimeSpan.FromMilliseconds(PressGesture.LongPressMs),
         };
         _longPressTimer.Tick += OnLongPressTimerTick;
         _autoHideTimer = new DispatcherTimer(DispatcherPriority.Background)
@@ -64,6 +68,15 @@ public partial class FloatingButtonWindow : Window
         };
         _displayChangeTimer.Tick += OnDisplayChangeTimerTick;
         SourceInitialized += OnSourceInitialized;
+        SizeChanged += (_, _) =>
+        {
+            // The HWND can still have the old profile's dimensions in ApplyAppearance.
+            if (IsLoaded)
+            {
+                _displayChangeTimer.Stop();
+                _displayChangeTimer.Start();
+            }
+        };
         Loaded += (_, _) =>
         {
             ApplyStoredPosition();
@@ -81,14 +94,24 @@ public partial class FloatingButtonWindow : Window
                 EnsureTopmost();
         };
         MouseEnter += (_, _) => RevealAndRestartAutoHide();
-        TouchEnter += (_, _) => RevealAndRestartAutoHide();
         LostMouseCapture += OnMouseLostCapture;
         LostTouchCapture += OnTouchLostCapture;
         ApplyAppearance();
     }
 
-    public void ApplySettings()
+    public void ApplySettings(AppSettings settings, bool locked, bool available)
     {
+        LockDot.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
+        LockDot.Fill = available ? System.Windows.Media.Brushes.Turquoise : System.Windows.Media.Brushes.Orange;
+        if (_pressed)
+            return; // Re-resolve after the old position is committed.
+        if (_settings.MonitorDeviceName == settings.MonitorDeviceName && _settings.SnapSide == settings.SnapSide &&
+            _settings.HorizontalPositionFraction == settings.HorizontalPositionFraction &&
+            _settings.VerticalPositionFraction == settings.VerticalPositionFraction &&
+            _settings.ButtonOpacity == settings.ButtonOpacity && _settings.ButtonSize == settings.ButtonSize &&
+            _settings.AutoPeek == settings.AutoPeek && _settings.AutoSnap == settings.AutoSnap)
+            return;
+        _settings = settings;
         ApplyAppearance();
         if (_hWnd != 0 && IsLoaded)
         {
@@ -127,6 +150,19 @@ public partial class FloatingButtonWindow : Window
 
     private nint WindowProc(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
     {
+        // WPF may surface an aborted WM_POINTERUP as an ordinary TouchUp.
+        // The native pointer ID is distinct from the WPF TouchDevice ID.
+        const int wmPointerUpdate = 0x0245, wmPointerDown = 0x0246, wmPointerUp = 0x0247, wmPointerCaptureChanged = 0x024C;
+        var flags = (long)wParam;
+        var pointerId = (int)(flags & 0xffff);
+        if (message == wmPointerDown && !_pressed)
+            _nativePointerId = pointerId;
+        if (_touchId != null && _nativePointerId == pointerId && !_releasingTouchCapture &&
+            (message == wmPointerCaptureChanged ||
+             (message is wmPointerUp or wmPointerUpdate && (flags & 0x80000000L) != 0)))
+            CancelPress();
+        if (message == 0x001F && _pressed) // WM_CANCELMODE
+            CancelPress();
         if (message == NativeMethods.WmMouseActivate)
         {
             handled = true;
@@ -187,137 +223,128 @@ public partial class FloatingButtonWindow : Window
         return true;
     }
 
+    public void StopInput()
+    {
+        IsHitTestVisible = false;
+        StopTimers();
+    }
+
     private void StopTimers()
     {
+        if (_pressed)
+            CancelPress();
+        _longPressTimer.Stop();
+        _autoHideTimer.Stop();
         _topmostTimer.Stop();
         _displayChangeTimer.Stop();
+        StopSnapAnimation();
     }
 
     private void OnMouseLeftDown(object sender, MouseButtonEventArgs e)
     {
-        if (_touchId is not null || e.ChangedButton != MouseButton.Left)
-            return;
-        BeginPress(GetCursorPoint(), isTouch: false, touchId: null);
-        CaptureMouse();
         e.Handled = true;
+        if (_pressed || e.StylusDevice is not null || e.ChangedButton != MouseButton.Left || !CaptureMouse())
+            return;
+        BeginPress(GetCursorPoint(), null);
     }
 
     private void OnMouseLeftUp(object sender, MouseButtonEventArgs e)
     {
-        if (_touchId is not null || !_pressed || _isTouchPress || e.ChangedButton != MouseButton.Left)
-            return;
-        _releasingMouseCapture = true;
-        ReleaseMouseCapture();
-        _releasingMouseCapture = false;
-        CompletePress(GetCursorPoint());
         e.Handled = true;
+        if (!_gesture.Owns(null) || e.StylusDevice is not null)
+            return;
+        var point = GetCursorPoint();
+        _releasingMouseCapture = true;
+        try { ReleaseMouseCapture(); }
+        finally { _releasingMouseCapture = false; }
+        CompletePress(point);
     }
 
     private void OnMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
     {
-        if (!_pressed || _isTouchPress)
-        {
-            RevealAndRestartAutoHide();
+        if (e.StylusDevice is not null)
             return;
-        }
-        UpdatePress(GetCursorPoint());
+        if (!_pressed)
+            RevealAndRestartAutoHide();
+        else if (_gesture.Owns(null))
+            UpdatePress(GetCursorPoint());
     }
 
     private void OnMouseRightUp(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton != MouseButton.Right)
+        e.Handled = true;
+        if (e.StylusDevice is not null || _pressed)
             return;
         RevealAndRestartAutoHide();
-        _openSettings();
-        e.Handled = true;
+        _gesture.RightClick();
     }
 
     private void OnTouchDown(object sender, TouchEventArgs e)
     {
-        if (_pressed)
-        {
-            e.Handled = true;
-            return;
-        }
-        if (!e.TouchDevice.Capture(this, CaptureMode.Element))
-        {
-            e.Handled = true;
-            return;
-        }
-        _touchId = e.TouchDevice.Id;
-        BeginPress(ToScreenPoint(e.GetTouchPoint(this).Position), isTouch: true, _touchId);
         e.Handled = true;
+        if (!_pressed && e.TouchDevice.Capture(this, CaptureMode.Element))
+            BeginPress(ToScreenPoint(e.GetTouchPoint(this).Position), e.TouchDevice.Id);
     }
 
     private void OnTouchMove(object sender, TouchEventArgs e)
     {
-        if (!_pressed || !_isTouchPress || e.TouchDevice.Id != _touchId)
-            return;
-        UpdatePress(ToScreenPoint(e.GetTouchPoint(this).Position));
         e.Handled = true;
+        if (_gesture.Owns(e.TouchDevice.Id))
+            UpdatePress(ToScreenPoint(e.GetTouchPoint(this).Position));
     }
 
     private void OnTouchUp(object sender, TouchEventArgs e)
     {
-        if (!_pressed || !_isTouchPress || e.TouchDevice.Id != _touchId)
-            return;
-        _releasingTouchCapture = true;
-        e.TouchDevice.Capture(null);
-        _releasingTouchCapture = false;
-        CompletePress(ToScreenPoint(e.GetTouchPoint(this).Position));
-        _touchId = null;
         e.Handled = true;
+        if (!_gesture.Owns(e.TouchDevice.Id))
+            return;
+        var point = ToScreenPoint(e.GetTouchPoint(this).Position);
+        _releasingTouchCapture = true;
+        try { e.TouchDevice.Capture(null); }
+        finally { _releasingTouchCapture = false; }
+        CompletePress(point);
     }
 
-    private void BeginPress(NativeMethods.NativePoint screenPoint, bool isTouch, int? touchId)
+    private void BeginPress(NativeMethods.NativePoint screenPoint, int? touchId)
     {
+        var revealOnly = _isTucked || (touchId.HasValue && _revealing);
+        if (_isTucked || _revealing)
+            MoveToDockedPosition(tuck: false, animate: false);
         StopSnapAnimation();
         SetOpacity(_settings.ButtonOpacity);
         _autoHideTimer.Stop();
-        _pressed = true;
-        _dragging = false;
-        _longPressTriggered = false;
-        _isTouchPress = isTouch;
         _touchId = touchId;
         _pressScreenPoint = screenPoint;
         _pressWatch = Stopwatch.StartNew();
         NativeMethods.GetWindowRect(_hWnd, out _pressWindowRect);
-        if (isTouch)
+        _gesture.Down(touchId, revealOnly);
+        _profile = _pressScope(revealOnly);
+        if (touchId.HasValue)
+        {
+            _longPressTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, PressGesture.LongPressMs - _pressWatch.ElapsedMilliseconds));
             _longPressTimer.Start();
+        }
     }
 
     private void UpdatePress(NativeMethods.NativePoint screenPoint)
     {
-        if (_longPressTriggered)
-            return;
         var dx = screenPoint.X - _pressScreenPoint.X;
         var dy = screenPoint.Y - _pressScreenPoint.Y;
-        if (!_dragging)
-        {
-            var scale = Math.Max(1, (NativeMethods.GetDpiForWindow(_hWnd) / 96.0));
-            if (dx * dx + dy * dy < Math.Pow(DragThresholdDip * scale, 2))
-                return;
-            _dragging = true;
-            _longPressTimer.Stop();
-        }
-
-        NativeMethods.SetWindowPos(
-            _hWnd,
-            0,
-            _pressWindowRect.Left + dx,
-            _pressWindowRect.Top + dy,
-            0,
-            0,
-            NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
+        var scale = Math.Max(1, NativeMethods.GetDpiForWindow(_hWnd) / 96.0);
+        if (!_gesture.Move(_touchId, dx / scale, dy / scale))
+            return;
+        _longPressTimer.Stop();
+        NativeMethods.SetWindowPos(_hWnd, 0, _pressWindowRect.Left + dx, _pressWindowRect.Top + dy,
+            0, 0, NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
     }
 
     private void CompletePress(NativeMethods.NativePoint screenPoint)
     {
         if (!_pressed)
             return;
+        var elapsed = _pressWatch!.ElapsedMilliseconds;
         _longPressTimer.Stop();
-        var touchLongPress = _isTouchPress && (_longPressTriggered || _pressWatch?.Elapsed >= TimeSpan.FromMilliseconds(500));
-        _pressed = false;
+        UpdatePress(screenPoint);
         if (_dragging)
         {
             if (_settings.AutoSnap)
@@ -325,65 +352,49 @@ public partial class FloatingButtonWindow : Window
             else
                 PersistCurrentPosition();
         }
-        else if (touchLongPress)
-        {
-            if (!_longPressTriggered)
-            {
-                _longPressTriggered = true;
-                _openSettings();
-            }
-        }
-        else if (!_longPressTriggered)
-        {
-            _ = _capture();
-        }
-        _pressWatch?.Stop();
-        _pressWatch = null;
-        _dragging = false;
-        _isTouchPress = false;
-        RevealAndRestartAutoHide();
+        _gesture.Up(_touchId, elapsed);
+        EndPress();
     }
 
     private void OnMouseLostCapture(object sender, System.Windows.Input.MouseEventArgs e)
     {
-        if (!_releasingMouseCapture && _pressed && !_isTouchPress)
+        if (!_releasingMouseCapture && _gesture.Owns(null))
             CancelPress();
     }
 
     private void OnTouchLostCapture(object? sender, TouchEventArgs e)
     {
-        if (_releasingTouchCapture || !_pressed || !_isTouchPress || e.TouchDevice.Id != _touchId)
-            return;
-        CancelPress();
+        if (!_releasingTouchCapture && _gesture.Owns(e.TouchDevice.Id))
+            CancelPress();
     }
 
     private void CancelPress()
     {
         _longPressTimer.Stop();
-        if (_dragging)
-        {
-            if (_settings.AutoSnap && NativeMethods.GetWindowRect(_hWnd, out var rect))
-                SnapToNearestEdge(new NativeMethods.NativePoint(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2));
-            else
-                PersistCurrentPosition();
-        }
-        _pressed = false;
-        _dragging = false;
-        _longPressTriggered = false;
-        _isTouchPress = false;
+        var restore = _dragging;
+        _gesture.Lost(_touchId);
+        if (restore && IsLoaded)
+            ApplyStoredPosition();
+        EndPress();
+    }
+
+    private void EndPress()
+    {
         _touchId = null;
-        _pressWatch?.Stop();
         _pressWatch = null;
+        _refresh();
         RevealAndRestartAutoHide();
     }
 
     private void OnLongPressTimerTick(object? sender, EventArgs e)
     {
-        _longPressTimer.Stop();
-        if (!_pressed || _dragging)
+        if (_pressWatch is { ElapsedMilliseconds: < PressGesture.LongPressMs })
+        {
+            _longPressTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, PressGesture.LongPressMs - _pressWatch.ElapsedMilliseconds));
             return;
-        _longPressTriggered = true;
-        _openSettings();
+        }
+        _longPressTimer.Stop();
+        _gesture.Tick(_pressWatch?.ElapsedMilliseconds ?? 0);
     }
 
     private void SnapToNearestEdge(NativeMethods.NativePoint pointer)
@@ -406,7 +417,7 @@ public partial class FloatingButtonWindow : Window
         _settings.HorizontalPositionFraction = side == "Left" ? 0 : 1;
         _settings.VerticalPositionFraction = ToFraction(y, work.Top, work.Bottom - current.Height);
         AnimateSnap(current, x, y);
-        _ = SavePositionAsync();
+        _savePosition(_profile, _settings);
     }
 
     private void PersistCurrentPosition()
@@ -421,7 +432,7 @@ public partial class FloatingButtonWindow : Window
         _settings.MonitorDeviceName = monitor.DeviceName;
         _settings.HorizontalPositionFraction = ToFraction(current.Left, monitor.WorkArea.Left, monitor.WorkArea.Right - current.Width);
         _settings.VerticalPositionFraction = ToFraction(current.Top, monitor.WorkArea.Top, monitor.WorkArea.Bottom - current.Height);
-        _ = SavePositionAsync();
+        _savePosition(_profile, _settings);
     }
 
     private void ApplyStoredPosition()
@@ -486,6 +497,7 @@ public partial class FloatingButtonWindow : Window
             _snapAnimation = null;
         }
         _snapWatch = null;
+        _revealing = false;
     }
 
     private void ApplyAppearance()
@@ -565,6 +577,7 @@ public partial class FloatingButtonWindow : Window
         if (animate)
         {
             AnimateSnap(current, targetX, targetY);
+            _revealing = !tuck;
             return;
         }
 
@@ -607,18 +620,4 @@ public partial class FloatingButtonWindow : Window
 
     private static double ToFraction(int value, int minimum, int maximum) =>
         maximum <= minimum ? 0 : Math.Clamp((value - minimum) / (double)(maximum - minimum), 0, 1);
-
-    private async Task SavePositionAsync()
-    {
-        try
-        {
-            await _settingsService.SaveAsync(_settings);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
 }

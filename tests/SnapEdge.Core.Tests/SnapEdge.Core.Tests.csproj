@@ -16,5 +16,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\SnapEdge.Core\SnapEdge.Core.csproj" />
+    <Compile Include="..\..\src\SnapEdge.App\Services\SettingsService.cs" Link="Services\SettingsService.cs" />
+    <Compile Include="..\..\src\SnapEdge.App\Services\ArchiveWriter.cs" Link="Services\ArchiveWriter.cs" />
   </ItemGroup>
 </Project>

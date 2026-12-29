@@ -12,6 +12,7 @@
         PreviewMouseLeftButtonUp="OnMouseLeftUp"
         PreviewMouseMove="OnMouseMove"
         PreviewMouseRightButtonUp="OnMouseRightUp"
+        Stylus.IsPressAndHoldEnabled="False" Stylus.IsFlicksEnabled="False"
         PreviewTouchDown="OnTouchDown"
         PreviewTouchMove="OnTouchMove"
         PreviewTouchUp="OnTouchUp">
@@ -31,5 +32,8 @@
         </Grid>
       </Viewbox>
     </Border>
+    <Ellipse x:Name="LockDot" Visibility="Collapsed" Width="10" Height="10"
+             Margin="0,7,7,0" Stroke="#17212B" StrokeThickness="2"
+             HorizontalAlignment="Right" VerticalAlignment="Top" />
   </Grid>
 </Window>

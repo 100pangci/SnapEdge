@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace SnapEdge.App.Interop;
 
@@ -24,6 +26,50 @@ internal static class NativeMethods
     internal const uint DwmaExtendedFrameBounds = 9;
     internal const uint GaRoot = 2;
     internal const uint MonDefaultToNearest = 2;
+    internal const uint EventObjectDestroy = 0x8001;
+    internal const uint WinEventSkipOwnProcess = 2;
+    internal const uint ProcessQueryLimitedInformation = 0x1000;
+
+    internal delegate bool WindowEnumProc(nint hWnd, nint data);
+    internal delegate void WinEventProc(nint hook, uint eventType, nint hWnd,
+        int objectId, int childId, uint threadId, uint eventTime);
+
+    [DllImport("user32.dll")]
+    internal static extern nint SetWinEventHook(uint eventMin, uint eventMax, nint module,
+        WinEventProc callback, uint processId, uint threadId, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool UnhookWinEvent(nint hook);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool EnumWindows(WindowEnumProc callback, nint data);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    internal static extern int GetWindowText(nint hWnd, StringBuilder title, int maxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    internal static extern int GetClassName(nint hWnd, StringBuilder name, int maxCount);
+
+    [DllImport("user32.dll")]
+    internal static extern nint GetDesktopWindow();
+
+    [DllImport("user32.dll")]
+    internal static extern nint GetShellWindow();
+
+    [DllImport("kernel32.dll")]
+    internal static extern SafeProcessHandle OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetProcessTimes(SafeProcessHandle process, out long creation,
+        out long exit, out long kernel, out long user);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags,
+        StringBuilder path, ref int size);
 
     [DllImport("user32.dll")]
     internal static extern nint GetForegroundWindow();

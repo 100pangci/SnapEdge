@@ -1,0 +1,51 @@
+<UserControl x:Class="SnapEdge.App.Windows.GamepadPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Foreground="#FFEAF1F3" FontSize="14" IsTabStop="False">
+  <StackPanel>
+    <Border Style="{DynamicResource SectionCardStyle}">
+      <StackPanel>
+        <TextBlock Text="设备与适用范围 · 全局" FontSize="16" FontWeight="SemiBold" />
+        <CheckBox x:Name="EnabledBox" Click="OnDeviceChanged" Content="启用 XInput 手柄截图" />
+        <ComboBox x:Name="SlotBox" MinHeight="42" SelectionChanged="OnDeviceChanged"
+                  AutomationProperties.Name="使用的手柄槽位">
+          <ComboBoxItem Content="任意手柄" />
+          <ComboBoxItem Content="手柄 1" />
+          <ComboBoxItem Content="手柄 2" />
+          <ComboBoxItem Content="手柄 3" />
+          <ComboBoxItem Content="手柄 4" />
+        </ComboBox>
+        <TextBlock x:Name="DeviceStatus" Margin="0,10,0,0" Foreground="{DynamicResource AccentBrush}"
+                   TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+        <CheckBox x:Name="AllowAnyBox" Click="OnDeviceChanged" Content="允许任意有效前台窗口" />
+        <TextBlock Foreground="{DynamicResource TextMutedBrush}" FontSize="13" TextWrapping="Wrap"
+                   Text="默认仅限已有配置的前台游戏或有效锁定窗口。设置在前台或正在录入时暂停手柄截图。游戏仍能收到这些按键。" />
+      </StackPanel>
+    </Border>
+    <Border Style="{DynamicResource SectionCardStyle}">
+      <StackPanel>
+        <TextBlock x:Name="BindingTitle" FontSize="16" FontWeight="SemiBold" />
+        <TextBlock x:Name="BindingValue" Margin="0,8,0,12" FontSize="20" FontWeight="SemiBold"
+                   Foreground="{DynamicResource AccentBrush}" TextWrapping="Wrap" />
+        <WrapPanel x:Name="BindingActions">
+          <Button x:Name="RecordButton" Content="录入组合键" Margin="0,0,8,8" Click="OnStartRecording" />
+          <Button x:Name="ClearButton" Style="{DynamicResource Quiet}" Click="OnClear" />
+          <Button Content="恢复推荐" Style="{DynamicResource Quiet}" Click="OnRecommended" />
+          <Button x:Name="InheritButton" Content="继承全局" Style="{DynamicResource Quiet}" Click="OnInherit" />
+        </WrapPanel>
+        <StackPanel x:Name="RecordingPanel" Visibility="Collapsed">
+          <TextBlock x:Name="RecordingStatus" Margin="0,0,0,10" TextWrapping="Wrap"
+                     AutomationProperties.LiveSetting="Polite" />
+          <WrapPanel>
+            <Button x:Name="AcceptButton" Content="使用此组合" Margin="0,0,8,8" Click="OnAccept" />
+            <Button Content="取消录入" Style="{DynamicResource Quiet}" Click="OnCancel" />
+          </WrapPanel>
+        </StackPanel>
+        <TextBlock Foreground="{DynamicResource TextMutedBrush}" FontSize="13" TextWrapping="Wrap"
+                   Text="开启总开关后，在同一手柄上同时按住 2 或 3 个不同按键。组合首次成立即截图，组合中的按键全部松开后可再次触发。" />
+        <TextBlock Foreground="{DynamicResource TextMutedBrush}" FontSize="13" TextWrapping="Wrap"
+                   Margin="0,6,0,0" Text="推荐 Back + RB。支持 A、B、X、Y、方向键、LB、RB、LT、RT、左右摇杆按下、Start、Back。" />
+      </StackPanel>
+    </Border>
+  </StackPanel>
+</UserControl>
