@@ -22,6 +22,13 @@ public sealed record WindowTarget(
 
 public enum WindowAvailability { Available, Temporary, Invalid }
 
+/// <summary>Target is safe to capture. A failed lock still identifies the profile and its binding.</summary>
+public sealed record WindowSnapshot(WindowTarget? Foreground, WindowTarget? Recent, WindowTarget? Locked,
+    WindowTarget? Target, string Status, string? Failure, bool IsOwnForeground, WindowAvailability LockState)
+{
+    public WindowTarget? DisplayTarget => Locked ?? Target ?? Recent;
+}
+
 /// <summary>Session-only selection. A failed lock remains selected until explicit user action.</summary>
 public sealed class WindowSelection(Func<WindowTarget, WindowAvailability> validate)
 {
@@ -29,14 +36,21 @@ public sealed class WindowSelection(Func<WindowTarget, WindowAvailability> valid
     public WindowTarget? Recent { get; private set; }
     public WindowTarget? Foreground { get; private set; }
     public WindowAvailability LockState { get; private set; }
+    private bool _recentAvailable;
 
     public void Sample(WindowTarget? foreground)
     {
         Foreground = foreground;
         if (foreground is not null)
             Recent = foreground;
-        else if (Recent is not null && validate(Recent) == WindowAvailability.Invalid)
-            Recent = null;
+        _recentAvailable = foreground != null;
+        if (foreground is null && Recent is not null)
+        {
+            var state = validate(Recent);
+            if (state == WindowAvailability.Invalid)
+                Recent = null;
+            _recentAvailable = state == WindowAvailability.Available;
+        }
 
         if (Locked is null || LockState == WindowAvailability.Invalid)
             return;
@@ -52,8 +66,7 @@ public sealed class WindowSelection(Func<WindowTarget, WindowAvailability> valid
             return LockState == WindowAvailability.Available ? Locked : null;
         if (Foreground is not null)
             return Foreground;
-        return allowFallback && Recent is not null && validate(Recent) == WindowAvailability.Available
-            ? Recent : null;
+        return allowFallback && _recentAvailable ? Recent : null;
     }
 
     // Compare the sampled eligibility at delivery as well. Changing titles do not rearm the pad.

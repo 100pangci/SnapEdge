@@ -544,14 +544,14 @@
                 <TextBlock Text="截图窗口" FontSize="16" FontWeight="SemiBold" />
                 <TextBlock x:Name="Target" Style="{StaticResource Hint}" />
                 <WrapPanel>
-                  <Button Content="锁定当前游戏" Click="OnLock" Margin="0,0,8,6" />
-                  <Button Content="跟随前台 / 解锁" Style="{StaticResource Quiet}" Click="OnUnlock" />
+                  <Button x:Name="LockCurrent" Content="锁定当前游戏" Click="OnLock" Margin="0,0,8,6" />
+                  <Button x:Name="Unlock" Content="跟随前台 / 解锁" Style="{StaticResource Quiet}" Click="OnUnlock" />
                   <Button Content="选择窗口…" Style="{StaticResource Quiet}" Click="OnChoose" />
                 </WrapPanel>
                 <StackPanel x:Name="Chooser" Visibility="Collapsed">
                   <ComboBox x:Name="LockList" ItemTemplate="{StaticResource WindowChoice}" AutomationProperties.Name="可锁定窗口" Margin="0,8,0,8" />
                   <WrapPanel>
-                    <Button Content="锁定所选窗口" Click="OnConfirmLock" Margin="0,0,8,6"/>
+                    <Button x:Name="LockSelected" Content="锁定所选窗口" Click="OnConfirmLock" Margin="0,0,8,6"/>
                     <Button Style="{StaticResource Quiet}" Content="刷新" Click="OnChoose" />
                   </WrapPanel>
                 </StackPanel>
@@ -648,14 +648,14 @@
                 <TextBlock Text="添加游戏" FontSize="16" FontWeight="SemiBold" />
                 <TextBlock x:Name="CandidateLabel" Style="{StaticResource Hint}" />
                 <WrapPanel>
-                  <Button Content="从当前游戏创建" Click="OnCreate" Margin="0,0,8,6" />
+                  <Button x:Name="CreateCurrent" Content="从当前游戏创建" Click="OnCreate" Margin="0,0,8,6" />
                   <Button Style="{StaticResource Quiet}" Content="浏览 EXE…" Click="OnBrowseGame" />
                 </WrapPanel>
                 <CheckBox x:Name="GameDate" Content="新配置启用「游戏 / 日期」归档" />
                 <TextBlock Style="{StaticResource Hint}" Text="也可从运行中的窗口选择。启动器、游戏或缩放层可能属于不同程序，请选实际出画面的窗口。" />
                 <ComboBox x:Name="GameList" ItemTemplate="{StaticResource WindowChoice}" AutomationProperties.Name="运行中的游戏窗口" Margin="0,0,0,10"/>
                 <WrapPanel>
-                  <Button Style="{StaticResource Quiet}" Content="从所选窗口创建" Click="OnCreateSelected" />
+                  <Button x:Name="CreateSelected" Style="{StaticResource Quiet}" Content="从所选窗口创建" Click="OnCreateSelected" />
                   <Button Style="{StaticResource Quiet}" Content="刷新列表" Click="OnRefreshGames" />
                 </WrapPanel>
               </StackPanel>
@@ -682,7 +682,7 @@
             <Border Style="{StaticResource SectionCardStyle}">
               <StackPanel>
                 <DockPanel>
-                  <Button DockPanel.Dock="Right" HorizontalAlignment="Right" Style="{StaticResource Quiet}" Tag="Output"
+                  <Button x:Name="ResetOutput" DockPanel.Dock="Right" HorizontalAlignment="Right" Style="{StaticResource Quiet}" Tag="Output"
                       Content="恢复继承" Click="OnReset" Visibility="{Binding Visibility, ElementName=ProfileDetails}" />
                   <TextBlock Text="保存与归档" FontSize="16" FontWeight="SemiBold" />
                 </DockPanel>
@@ -700,9 +700,11 @@
                 <TextBlock Text="文件名模板" FontWeight="SemiBold" FontSize="14" />
                 <TextBlock Style="{StaticResource Hint}" Text="{}{game} 游戏名   {exe} 程序名   {date} 年月日   {time} 时分秒   {ms} 毫秒" />
                 <DockPanel>
-                  <Button DockPanel.Dock="Right" Style="{StaticResource Quiet}" Margin="8,0,0,0" Content="默认" Click="OnTemplateDefault" />
-                  <TextBox x:Name="TemplateBox" TextChanged="OnTemplate" MaxLength="512" AutomationProperties.Name="文件名模板" />
+                  <Button x:Name="TemplateDefault" DockPanel.Dock="Right" Style="{StaticResource Quiet}" Margin="8,0,0,0" Content="默认" Click="OnTemplateDefault" />
+                  <TextBox x:Name="TemplateBox" TextChanged="OnTemplate" PreviewKeyDown="OnTemplateKey"
+                           LostKeyboardFocus="OnTemplateBlur" MaxLength="512" AutomationProperties.Name="文件名模板" />
                 </DockPanel>
+                <TextBlock Style="{StaticResource Hint}" Text="按 Enter 或离开输入框时保存有效模板，按 Esc 撤销。" />
                 <Border Background="#13292D" Padding="12" CornerRadius="8" Margin="0,10,0,8">
                   <StackPanel>
                     <TextBlock Text="路径预览" FontSize="12" Foreground="{StaticResource AccentBrush}" />

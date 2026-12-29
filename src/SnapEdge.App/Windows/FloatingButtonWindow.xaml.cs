@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -11,10 +10,17 @@ namespace SnapEdge.App.Windows;
 
 public partial class FloatingButtonWindow : Window
 {
+    private enum Motion { None, Dock, Tuck, Reveal }
+
+    private sealed record Press(WindowSnapshot Window, DateTimeOffset At, GameProfile? Profile,
+        AppSettings Effective, bool InterruptedDock);
+
+    private readonly AppSettings _document;
+    private readonly Func<WindowSnapshot> _observe;
+    private readonly Action _positionChanged;
+    private readonly TimeProvider _clock;
     private AppSettings _settings;
-    private GameProfile? _profile;
-    private readonly Func<bool, GameProfile?> _pressScope;
-    private readonly Action<GameProfile?, AppSettings> _savePosition;
+    private Press? _press;
     private readonly Action _refresh;
     private readonly PressGesture _gesture;
     private readonly DispatcherTimer _longPressTimer;
@@ -28,25 +34,29 @@ public partial class FloatingButtonWindow : Window
     private int _nativePointerId;
     private bool _pressed => _gesture.Active;
     private bool _dragging => _gesture.Dragging;
-    private bool _revealing;
+    private Motion _motion;
     private bool _releasingMouseCapture;
     private bool _releasingTouchCapture;
     private bool _isTucked;
-    private Stopwatch? _pressWatch;
+    private long _pressStarted;
+    private double _pressScale;
     private DispatcherTimer? _snapAnimation;
-    private Stopwatch? _snapWatch;
+    private long _snapStarted;
     private NativeMethods.NativeRect _snapStartRect;
     private NativeMethods.NativePoint _snapEndPoint;
 
-    public FloatingButtonWindow(AppSettings settings, Func<bool, GameProfile?> pressScope, Action<GameProfile?, AppSettings> savePosition,
-        Func<CaptureInput, Candidate> capture, Action openSettings, Action refresh)
+    public FloatingButtonWindow(AppSettings settings, AppSettings document, Func<WindowSnapshot> observe,
+        Func<CaptureInput, DateTimeOffset, WindowSnapshot, Candidate> capture,
+        Action positionChanged, Action openSettings, Action refresh, TimeProvider? clock = null)
     {
         InitializeComponent();
         _settings = settings;
-        _pressScope = pressScope;
-        _savePosition = savePosition;
+        _document = document;
+        _observe = observe;
+        _positionChanged = positionChanged;
+        _clock = clock ?? TimeProvider.System;
         _refresh = refresh;
-        _gesture = new(capture, openSettings);
+        _gesture = new(input => capture(input, _press!.At, _press.Window), openSettings);
         _longPressTimer = new DispatcherTimer(DispatcherPriority.Input)
         {
             Interval = TimeSpan.FromMilliseconds(PressGesture.LongPressMs),
@@ -305,55 +315,92 @@ public partial class FloatingButtonWindow : Window
         CompletePress(point);
     }
 
-    private void BeginPress(NativeMethods.NativePoint screenPoint, int? touchId)
+    private long PressMilliseconds => (long)_clock.GetElapsedTime(_pressStarted).TotalMilliseconds;
+
+    internal void BeginPress(NativeMethods.NativePoint screenPoint, int? touchId)
     {
-        var revealOnly = _isTucked || (touchId.HasValue && _revealing);
-        if (_isTucked || _revealing)
+        if (_pressed)
+            return;
+        _pressStarted = _clock.GetTimestamp();
+        var at = _clock.GetLocalNow();
+        var revealOnly = _isTucked || (touchId.HasValue && _motion == Motion.Reveal);
+        var interruptedDock = _motion == Motion.Dock;
+        if (_isTucked || _motion == Motion.Reveal)
             MoveToDockedPosition(tuck: false, animate: false);
         StopSnapAnimation();
         SetOpacity(_settings.ButtonOpacity);
         _autoHideTimer.Stop();
         _touchId = touchId;
         _pressScreenPoint = screenPoint;
-        _pressWatch = Stopwatch.StartNew();
+        _pressScale = Math.Max(1, NativeMethods.GetDpiForWindow(_hWnd) / 96.0);
         NativeMethods.GetWindowRect(_hWnd, out _pressWindowRect);
+
+        // The displayed button may still belong to the previous foreground window.
+        // Sample only once, and leave the HWND under the pointer until a drag starts.
+        var window = _observe();
+        var path = window.DisplayTarget?.ExecutablePath;
+        _press = new(window, at, _document.Find(path), _document.Resolve(path), interruptedDock);
         _gesture.Down(touchId, revealOnly);
-        _profile = _pressScope(revealOnly);
         if (touchId.HasValue)
         {
-            _longPressTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, PressGesture.LongPressMs - _pressWatch.ElapsedMilliseconds));
+            _longPressTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, PressGesture.LongPressMs - PressMilliseconds));
             _longPressTimer.Start();
         }
     }
 
-    private void UpdatePress(NativeMethods.NativePoint screenPoint)
+    internal void UpdatePress(NativeMethods.NativePoint screenPoint)
     {
+        if (_press is null)
+            return;
         var dx = screenPoint.X - _pressScreenPoint.X;
         var dy = screenPoint.Y - _pressScreenPoint.Y;
-        var scale = Math.Max(1, NativeMethods.GetDpiForWindow(_hWnd) / 96.0);
-        if (!_gesture.Move(_touchId, dx / scale, dy / scale))
+        var wasDragging = _dragging;
+        if (!_gesture.Move(_touchId, dx / _pressScale, dy / _pressScale))
             return;
-        _longPressTimer.Stop();
-        NativeMethods.SetWindowPos(_hWnd, 0, _pressWindowRect.Left + dx, _pressWindowRect.Top + dy,
+        if (!wasDragging)
+        {
+            _longPressTimer.Stop();
+            _settings = _press.Effective;
+            ApplyAppearance();
+        }
+
+        // Keep the point under the finger stable across profile size and DPI changes.
+        if (!NativeMethods.GetWindowRect(_hWnd, out var current))
+            return;
+        var x = ToFraction(_pressScreenPoint.X, _pressWindowRect.Left, _pressWindowRect.Right);
+        var y = ToFraction(_pressScreenPoint.Y, _pressWindowRect.Top, _pressWindowRect.Bottom);
+        void Place(NativeMethods.NativeRect rect) => NativeMethods.SetWindowPos(_hWnd, 0,
+            screenPoint.X - (int)Math.Round(x * rect.Width), screenPoint.Y - (int)Math.Round(y * rect.Height),
             0, 0, NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
+        Place(current);
+        // WM_DPICHANGED can resize the HWND synchronously during SetWindowPos, even on the final move.
+        if (_dragging && NativeMethods.GetWindowRect(_hWnd, out var moved) &&
+            (moved.Width != current.Width || moved.Height != current.Height))
+            Place(moved);
     }
 
-    private void CompletePress(NativeMethods.NativePoint screenPoint)
+    internal void CompletePress(NativeMethods.NativePoint screenPoint)
     {
         if (!_pressed)
             return;
-        var elapsed = _pressWatch!.ElapsedMilliseconds;
+        var elapsed = PressMilliseconds;
         _longPressTimer.Stop();
         UpdatePress(screenPoint);
-        if (_dragging)
+        if (_press is null)
+            return;
+        var dragged = _dragging;
+        var saved = false;
+        if (dragged && _document.Find(_press.Window.DisplayTarget?.ExecutablePath) == _press.Profile)
         {
-            if (_settings.AutoSnap)
-                SnapToNearestEdge(screenPoint);
-            else
-                PersistCurrentPosition();
+            saved = _settings.AutoSnap ? SnapToNearestEdge(screenPoint) : PersistCurrentPosition();
+            if (saved)
+            {
+                _document.SetPosition(_press.Profile, _settings);
+                _positionChanged();
+            }
         }
         _gesture.Up(_touchId, elapsed);
-        EndPress();
+        EndPress(dragged, saved);
     }
 
     private void OnMouseLostCapture(object sender, System.Windows.Input.MouseEventArgs e)
@@ -368,43 +415,50 @@ public partial class FloatingButtonWindow : Window
             CancelPress();
     }
 
-    private void CancelPress()
+    internal void CancelPress()
     {
+        if (!_pressed)
+            return;
         _longPressTimer.Stop();
-        var restore = _dragging;
+        var dragged = _dragging;
         _gesture.Lost(_touchId);
-        if (restore && IsLoaded)
-            ApplyStoredPosition();
-        EndPress();
+        EndPress(dragged, saved: false);
     }
 
-    private void EndPress()
+    private void EndPress(bool dragged, bool saved)
     {
+        if (_press is null)
+            return;
         _touchId = null;
-        _pressWatch = null;
+        var interrupted = _press.InterruptedDock;
+        _press = null;
+        if (!IsLoaded || !IsVisible)
+            return;
         _refresh();
+        if (dragged && !saved)
+            ApplyStoredPosition();
+        else if (!dragged && interrupted && _settings.AutoSnap)
+            ApplyStoredPosition(animate: true);
         RevealAndRestartAutoHide();
     }
 
-    private void OnLongPressTimerTick(object? sender, EventArgs e)
+    internal void OnLongPressTimerTick(object? sender, EventArgs e)
     {
-        if (_pressWatch is { ElapsedMilliseconds: < PressGesture.LongPressMs })
+        var elapsed = PressMilliseconds;
+        if (_pressed && elapsed < PressGesture.LongPressMs)
         {
-            _longPressTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, PressGesture.LongPressMs - _pressWatch.ElapsedMilliseconds));
+            _longPressTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, PressGesture.LongPressMs - elapsed));
             return;
         }
         _longPressTimer.Stop();
-        _gesture.Tick(_pressWatch?.ElapsedMilliseconds ?? 0);
+        _gesture.Tick(elapsed);
     }
 
-    private void SnapToNearestEdge(NativeMethods.NativePoint pointer)
+    private bool SnapToNearestEdge(NativeMethods.NativePoint pointer)
     {
         var monitor = MonitorService.FindNearest(pointer) ?? MonitorService.GetPrimaryOrFirst();
         if (monitor is null || !NativeMethods.GetWindowRect(_hWnd, out var current))
-        {
-            PersistCurrentPosition();
-            return;
-        }
+            return false;
         var work = monitor.WorkArea;
         var leftDistance = Math.Abs(current.Left - work.Left);
         var rightDistance = Math.Abs(work.Right - current.Right);
@@ -416,26 +470,29 @@ public partial class FloatingButtonWindow : Window
         _settings.SnapSide = side;
         _settings.HorizontalPositionFraction = side == "Left" ? 0 : 1;
         _settings.VerticalPositionFraction = ToFraction(y, work.Top, work.Bottom - current.Height);
-        AnimateSnap(current, x, y);
-        _savePosition(_profile, _settings);
+        AnimateSnap(current, x, y, Motion.Dock);
+        return true;
     }
 
-    private void PersistCurrentPosition()
+    private bool PersistCurrentPosition()
     {
         _isTucked = false;
         if (!NativeMethods.GetWindowRect(_hWnd, out var current))
-            return;
+            return false;
         var center = new NativeMethods.NativePoint(current.Left + current.Width / 2, current.Top + current.Height / 2);
         var monitor = MonitorService.FindNearest(center);
         if (monitor is null)
-            return;
+            return false;
         _settings.MonitorDeviceName = monitor.DeviceName;
         _settings.HorizontalPositionFraction = ToFraction(current.Left, monitor.WorkArea.Left, monitor.WorkArea.Right - current.Width);
         _settings.VerticalPositionFraction = ToFraction(current.Top, monitor.WorkArea.Top, monitor.WorkArea.Bottom - current.Height);
-        _savePosition(_profile, _settings);
+        var (x, y) = GetStoredPosition(current, monitor);
+        if (current.Left != x || current.Top != y)
+            NativeMethods.SetWindowPos(_hWnd, 0, x, y, 0, 0, NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
+        return true;
     }
 
-    private void ApplyStoredPosition()
+    private void ApplyStoredPosition(bool animate = false)
     {
         if (_hWnd == 0 || !NativeMethods.GetWindowRect(_hWnd, out var current))
             return;
@@ -446,6 +503,11 @@ public partial class FloatingButtonWindow : Window
         if (monitor is null)
             return;
         var (x, y) = GetStoredPosition(current, monitor);
+        if (animate && (x != current.Left || y != current.Top))
+        {
+            AnimateSnap(current, x, y, Motion.Dock);
+            return;
+        }
         NativeMethods.SetWindowPos(_hWnd, 0, x, y, 0, 0, NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow);
     }
 
@@ -454,19 +516,20 @@ public partial class FloatingButtonWindow : Window
         var work = monitor.WorkArea;
         var x = _settings.AutoSnap
             ? string.Equals(_settings.SnapSide, "Left", StringComparison.OrdinalIgnoreCase) ? work.Left : work.Right - current.Width
-            : work.Left + (int)((work.Width - current.Width) * _settings.HorizontalPositionFraction);
-        var y = work.Top + (int)((work.Height - current.Height) * _settings.VerticalPositionFraction);
+            : work.Left + (int)Math.Round((work.Width - current.Width) * _settings.HorizontalPositionFraction);
+        var y = work.Top + (int)Math.Round((work.Height - current.Height) * _settings.VerticalPositionFraction);
         x = Math.Clamp(x, work.Left, Math.Max(work.Left, work.Right - current.Width));
         y = Math.Clamp(y, work.Top, Math.Max(work.Top, work.Bottom - current.Height));
         return (x, y);
     }
 
-    private void AnimateSnap(NativeMethods.NativeRect current, int targetX, int targetY)
+    private void AnimateSnap(NativeMethods.NativeRect current, int targetX, int targetY, Motion motion)
     {
         StopSnapAnimation();
+        _motion = motion;
         _snapStartRect = current;
         _snapEndPoint = new NativeMethods.NativePoint(targetX, targetY);
-        _snapWatch = Stopwatch.StartNew();
+        _snapStarted = _clock.GetTimestamp();
         _snapAnimation = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
         _snapAnimation.Tick += OnSnapAnimationTick;
         _snapAnimation.Start();
@@ -474,12 +537,18 @@ public partial class FloatingButtonWindow : Window
 
     private void OnSnapAnimationTick(object? sender, EventArgs e)
     {
-        if (_snapWatch is null || _hWnd == 0)
+        if (sender == _snapAnimation)
+            AdvanceAnimation();
+    }
+
+    internal void AdvanceAnimation()
+    {
+        if (_snapAnimation is null || _hWnd == 0)
         {
             StopSnapAnimation();
             return;
         }
-        var t = Math.Clamp(_snapWatch.Elapsed.TotalMilliseconds / 140, 0, 1);
+        var t = Math.Clamp(_clock.GetElapsedTime(_snapStarted).TotalMilliseconds / 140, 0, 1);
         var eased = 1 - Math.Pow(1 - t, 3);
         var x = _snapStartRect.Left + (int)((_snapEndPoint.X - _snapStartRect.Left) * eased);
         var y = _snapStartRect.Top + (int)((_snapEndPoint.Y - _snapStartRect.Top) * eased);
@@ -496,8 +565,7 @@ public partial class FloatingButtonWindow : Window
             _snapAnimation.Tick -= OnSnapAnimationTick;
             _snapAnimation = null;
         }
-        _snapWatch = null;
-        _revealing = false;
+        _motion = Motion.None;
     }
 
     private void ApplyAppearance()
@@ -535,7 +603,7 @@ public partial class FloatingButtonWindow : Window
         MoveToDockedPosition(tuck: true, animate: true);
     }
 
-    private void MoveToDockedPosition(bool tuck, bool animate)
+    internal void MoveToDockedPosition(bool tuck, bool animate)
     {
         if (_hWnd == 0 || !IsLoaded || !NativeMethods.GetWindowRect(_hWnd, out var current))
             return;
@@ -572,16 +640,15 @@ public partial class FloatingButtonWindow : Window
         }
 
         _isTucked = tuck;
+        StopSnapAnimation();
         if (current.Left == targetX && current.Top == targetY)
             return;
         if (animate)
         {
-            AnimateSnap(current, targetX, targetY);
-            _revealing = !tuck;
+            AnimateSnap(current, targetX, targetY, tuck ? Motion.Tuck : Motion.Reveal);
             return;
         }
 
-        StopSnapAnimation();
         NativeMethods.SetWindowPos(_hWnd, 0, targetX, targetY, 0, 0,
             NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
     }

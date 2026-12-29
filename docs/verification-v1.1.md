@@ -76,3 +76,38 @@ git diff --check
 - 真实游戏、Magpie、独占全屏和系统分辨率切换未验证。分别选择实际游戏及缩放层，核对标题、颜色和焦点，切换桌面与全屏分辨率后检查按钮可见、位置和 PNG 尺寸。断开副屏应回到可用屏幕。
 - Windows 10 2004、实体设备睡眠恢复、真实剪贴板占用、磁盘写满和长时间内存趋势尚未验证。可在专用环境开启复制并占用剪贴板，核对 PNG 留存及复制失败提示。模拟慢盘超过 8 秒后退出，核对剩余数量、继续等待和主动放弃两条路径。已验证信号阻塞和正常排空，未实测超时弹窗操作。
 - 未创建 PR 或触发远程 CI。所有回归用例都在解决方案已有测试项目中，现有 Windows CI 命令会自动运行。
+
+## v1.1.0 发布前复核（2026-12-29，UTC+8）
+
+以上各节是同日较早一轮的原始记录，起点为 `f0d9bca`，包括当时的性能数据与未推送状态。本轮于 23:15 开始，以 `origin/main` 的 `3a52cd4c357a7ed72f47dbd4e7f3ffc764453837` 为基线。旧 [Windows CI](https://github.com/100pangci/SnapEdge/actions/runs/52539792812) 和本地基线各通过 97 项，0 失败、0 跳过，构建 0 警告、0 错误。
+
+### 复现与自动化回归
+
+在基线的临时副本中仅替换窗口输入和可用性来源，用原来的应用刷新、定时发布和轮询路径重现 R1、R4。R2、R3 和 R5、R6 通过旧 DLL 的 STA 控件及窗口入口重现。新版测试依赖新增的快照、时钟与输入接口，不能原样编译到旧版。下表列出旧版的实际表现，以及在新项目 `tests/SnapEdge.App.Tests` 中验证的结果。
+
+| 编号与测试名 | 复现顺序及旧行为 | 修复后断言 |
+|---|---|---|
+| R1 · `ActiveRefreshBetweenTicksRestoresFirstGameImmediately`、`ObserveDoesNotPublishOrConsumeNextChange`、`FirstTickRestoresButtonAndLockIndicatorUsesSameWindow` | 发布 A，主动应用 B，两次采样 A，原手柄范围仍在 B。 | 首次采样即恢复 A 的实际窗口位置、透明度、状态、配置和组合键。另查锁定状态点的显隐及颜色。B 无配置时也恢复。旧输入丢弃，改标题和重复采样保留就绪，单独观察 B 不吞通知。已按下的 B 截图仍按原配置写入和复制。 |
+| R2 · `ReusedEditorCreatesOnlyTheRefreshedGame`、`FailedLockBlocksCreationUntilRestoreOrReselection`、`RecentGameIsRevalidatedWhileSettingsHasFocus`、`CreateRechecksIdentityAndKeepsManualSelectionIndependent` | 从 A 打开设置，切到或锁定 B，原候选仍显示并创建 A。 | 编辑对象和草稿仍为 A，候选及路径更新为 B。点击时有变化先提示。覆盖最小化、关闭、恢复、改锁、解锁、路径不可读、手动选择、同名不同目录与规范化去重，核对 JSON 重载清单。 |
+| R3 · `TemplatePrefixesNeverReachSettingsOrPng`、`ValidTemplateCommitsOnlyAtTheEditingBoundary`、`CancelInvalidPasteAndLateBlurPreserveInheritance` | 全选后逐字键入 `CG_{bad}`，在 `CG_` 时交付保存事件，旧值已经被前缀覆盖。 | 对全局、继承和显式覆盖分别检查内存、临时 JSON、重载和实际编码的 PNG。前缀期间和离开后仍用 `SnapEdge_`。合法模板在 Enter、失焦、切换及关闭时提交，得到 `CG_203045_123.png`。取消、恢复默认、恢复继承及迟到失焦不会串写。 |
+| R4 · `UnavailableLockReportsOncePerChordWithoutCapturing`、`LockLostAtDeliveryRequiresReleaseAndDestroyedLockNeedsReselection`、`ChangingLockBindingOrForegroundDropsQueuedChords`、`PausedDisabledAndReconnectedPadsCannotReplayFailure` | 锁 A，前台 B，最小化 A 并刷新。旧版作用范围为空，按组合的触发掩码为 0。 | 模拟 XInput 经真实轮询器、派发器和应用会话。最小化或销毁后每次完整按下只报一次相应原因，零取帧、建目录、保存和复制。测槽位、部分释放、恢复、重新选择、派发前失效、暂停、禁用、重连及旧事件淘汰。 |
+| R5 · `DragBeforeNextSampleUsesPressedGame`、`DragKeepsOriginalOwnerOrDiscardsObsoletePosition`、`TuckedTouchCanDragForNewGameWithoutStartingCapture` | 已显示开启吸附的 A，在采样前切到关闭吸附的 B，按下并拖过 8 DIP。旧版把 B 的横向比例记成了 0。 | 用正式按下入口验证两个方向的开关组合。只有 B 的位置改变，取消、删除、重绑均不写回。拖动中切 C、锁定优先和半隐藏唤出均按原手势处理，零保存和复制。 |
+| R6 · `InterruptedSnapUsesLatestEndpoint`、`InterruptedSnapRecalculatesForChangedPixelSize`、`NewGameDragTakesOverInterruptedSnap`、`TouchHoldOpensOnceAndMouseHoldStillCaptures` | 在 140 ms 动画的 60 ms 处轻点，旧 HWND 停在 X=116，左端应为 0。 | 轻点保存一张，拖动或取消零张。检查左右两侧、半隐藏开关、换游戏和模拟 96/192 DPI 物理尺寸变化。实际读取 HWND 坐标并核对 JSON 重载后新窗口位置。触摸在 499/500 ms 边界只开一次设置，鼠标长按仍截图。 |
+
+新项目用 STA 线程和 WPF Dispatcher，窗口事件及计时器回调在指定顺序执行。150 ms 采样、140 ms 动画及 500 ms 长按用模拟时间推进，300 ms 延迟保存由测试在指定字符处调用实际保存服务。截图源用合成帧，记录通知和复制回调。原有 Core 的 97 项同步回归，覆盖双窗口身份校验、取消与迟到帧、慢写入、容量、独立手柄请求、剪贴板顺序、退出排空、迁移备份和坏配置保护。
+
+### 本地构建与实机结果
+
+Windows 11 x64 Build 26200，.NET SDK 10.0.403。按本页开头的命令执行还原、Release 构建、测试、发布和差异检查。构建 0 警告、0 错误，Core 97 项及 App 42 项全部通过，合计 139 通过、0 失败、0 跳过。发布脚本只生成框架依赖的 win-x64 单文件 `SnapEdge.exe`，FileVersion 为 `1.1.0.0`。本地提交前构建为 27,131,151 字节，SHA-256 为 `038DBCCD1E8B15BFFF48B45F1626AB91251D2D568F68410DDCCFCA02926803D5`。此处哈希只标识本地测试文件，正式附件另行下载核验。
+
+使用隔离的 `LOCALAPPDATA` 与临时截图目录，关闭实际剪贴板写入和开机启动。用不同目录的同名测试程序分别创建红 A 和蓝 B，A 进程另有绿 C。用鼠标、UI Automation 和真实 WGC 取图，核对 540×320 PNG 的中心 RGB。
+
+- 旧单文件在 69.7 ms 内完成 A → B → A 后，650 ms 后按钮仍在 B。新版在 31 ms 内完成同样切换，约 166 ms 观察到按钮回到 A，保存的是按下时的蓝 B（37/63/215）。
+- 从 A 打开设置后切 B，再次右键唤起同一设置窗口，编辑对象仍为 A，创建的是 B。模拟从 `C` 输入到 `CG_{bad}`，在 `CG_` 暂停 410 ms。旧版实际生成 `CG_.png`。新版失焦和重开后继承未变，第一次蓝图使用 `SnapEdge_`，有效提交后使用 `CG_`。
+- 同进程 C 在前台，锁 A 时两次保存红图（218/57/37），中间最小化 A 时没有新增图片，恢复后仍可截 A。解锁后保存绿图（40/176/72）。该组含前述两张蓝图，共 5 张，正常退出码 0。
+- 独立 PerMonitorV2 测试进程在双屏驱动相同 Release 代码，用可控输入点、时钟和模拟帧源核验真实坐标。主屏 120 DPI 宽 78 像素，左副屏 192 DPI 宽 125 像素。单次跨屏移动到 (-2560, 768)，按钮左上角为 (-2622, 706)。60 ms 时 X 为 -3612，轻点确认一次，动画最终停在 X=-3840。此项覆盖 HWND 和 DPI，未用它测量 WGC 延迟。
+- 本轮发布版的拖动与动画中断由上面的可控 WPF 测试覆盖。真实鼠标和系统触摸的补充桌面回归在遇到外部输入时会暂停，未完成的步骤不计为通过。
+
+### 覆盖边界
+
+本机四个 XInput 槽位均未连接，手柄测试使用模拟来源。未使用实体掌机、真实触屏、实体手柄、真实游戏或 Magpie 缩放环境，未复测 Windows 10、独占全屏、断屏和系统睡眠恢复。系统剪贴板未改写，顺序与失败处理使用可控回调验证。未重测原记录的压力及性能样本。此节只记录提交前验证，不包含后续远程检查或正式附件结果。

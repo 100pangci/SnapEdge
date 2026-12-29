@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shell;
@@ -21,17 +22,16 @@ public partial class SettingsWindow : Window
     private readonly WindowTracker _windows;
     private readonly GamepadService _gamepad;
     private readonly Action _changed;
-    private readonly WindowTarget? _candidate;
+    private WindowTarget? _candidate;
     private readonly string? _warning;
     private GameProfile? _editing;
     private bool _loading = true;
 
-    public SettingsWindow(AppSettings settings, WindowTracker windows, GamepadService gamepad, WindowTarget? target,
+    public SettingsWindow(AppSettings settings, WindowTracker windows, GamepadService gamepad, WindowSnapshot snapshot,
         Action changed, string? warning)
     {
         _settings = settings;
         _windows = windows;
-        _candidate = target;
         _gamepad = gamepad;
         _changed = changed;
         _warning = warning;
@@ -49,10 +49,10 @@ public partial class SettingsWindow : Window
         StateChanged += OnWindowStateChanged;
         Width = Math.Min(Width, SystemParameters.WorkArea.Width);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
-        CandidateLabel.Text = target is null ? "打开设置时没有可用的游戏窗口。" :
-            $"打开设置时的目标 · {target.Label}\n{target.ExecutablePath ?? "路径不可读，请浏览 EXE。"}";
         GameList.Loaded += (_, _) => Populate(GameList);
-        Edit(settings.Find(target?.ExecutablePath));
+        var profile = settings.Find(snapshot.DisplayTarget?.ExecutablePath);
+        ShowActive(snapshot, profile);
+        Edit(profile);
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -108,19 +108,34 @@ public partial class SettingsWindow : Window
             ? "M 6,2 H 13 V 9 M 3,5 H 10 V 12 H 3 Z"
             : "M 3,3 H 13 V 13 H 3 Z");
     }
-    public void ShowActive(WindowTarget? target, GameProfile? profile)
+
+    public void ShowActive(WindowSnapshot snapshot, GameProfile? profile)
     {
-        Target.Text = $"{_windows.Status}\n{target?.ExecutablePath ?? "未匹配 · 没有可读取的程序路径"}";
+        var target = snapshot.DisplayTarget;
+        Target.Text = $"{snapshot.Status}\n{target?.ExecutablePath ?? "未匹配 · 没有可读取的程序路径"}";
         var match = profile == null && target != null ? "全局默认值（未匹配）" : ProfileName(profile);
-        ActiveLabel.Text = $"生效中 · {match}    /    {_windows.Status}";
+        ActiveLabel.Text = $"生效中 · {match}    /    {snapshot.Status}";
         ActiveLabel.ToolTip = Target.Text;
+
+        // An unavailable lock still owns the profile, but cannot be used to create one.
+        var previous = _candidate;
+        _candidate = snapshot.Target;
+        var path = AppSettings.NormalizeExecutable(_candidate?.ExecutablePath);
+        CreateCurrent.IsEnabled = path != null;
+        CandidateLabel.Text = _candidate != null
+            ? $"当前游戏 · {_candidate.Label}\n{path ?? "程序路径不可读，请选择其他窗口或浏览 EXE。"}"
+            : snapshot.Locked == null ? snapshot.Status : $"{Target.Text}\n{snapshot.Failure}";
+        if (!_loading && _editing == null && previous?.ExecutablePath != _candidate?.ExecutablePath)
+            Preview();
     }
 
     private static string ProfileName(GameProfile? profile) => profile == null ? "全局默认值" :
         string.IsNullOrWhiteSpace(profile.DisplayName) ? Path.GetFileNameWithoutExtension(profile.ExecutablePath) : profile.DisplayName;
 
-    private void Edit(GameProfile? profile)
+    private void Edit(GameProfile? profile, bool discardTemplate = false)
     {
+        if (!discardTemplate)
+            CommitTemplate();
         _loading = true;
         _editing = profile;
         Scope.Items.Clear();
@@ -277,7 +292,7 @@ public partial class SettingsWindow : Window
         if (_editing == null) return;
         var group = Enum.Parse<ProfileGroup>((string)((Button)sender).Tag);
         _editing.Reset(group);
-        Edit(_editing);
+        Edit(_editing, discardTemplate: group is ProfileGroup.Output or ProfileGroup.All);
         Changed();
     }
 
@@ -287,7 +302,7 @@ public partial class SettingsWindow : Window
             "SnapEdge", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
             return;
         _settings.Profiles.Remove(_editing);
-        Edit(null);
+        Edit(null, discardTemplate: true);
         Changed();
     }
 
@@ -313,7 +328,19 @@ public partial class SettingsWindow : Window
 
     private void OnRefreshGames(object sender, RoutedEventArgs e) => Populate(GameList);
 
-    private void OnCreate(object sender, RoutedEventArgs e) => Create(_candidate?.ExecutablePath);
+    private void OnCreate(object sender, RoutedEventArgs e)
+    {
+        var shown = _candidate;
+        var current = _windows.Refresh().Target;
+        if (shown == null || current == null || !shown.SameInstance(current) ||
+            !StringComparer.OrdinalIgnoreCase.Equals(AppSettings.NormalizeExecutable(shown.ExecutablePath),
+                AppSettings.NormalizeExecutable(current.ExecutablePath)))
+        {
+            HintLabel.Text = "当前游戏已变化，请核对窗口和路径后再创建。";
+            return;
+        }
+        Create(current.ExecutablePath);
+    }
 
     private void OnCreateSelected(object sender, RoutedEventArgs e) => Create((GameList.SelectedItem as WindowTarget)?.ExecutablePath);
 
@@ -349,6 +376,7 @@ public partial class SettingsWindow : Window
     private void OnRebind(object sender, RoutedEventArgs e)
     {
         if (_editing == null || BrowseExe() is not { } path) return;
+        CommitTemplate();
         if (!_settings.Rebind(_editing, path))
         {
             if (_settings.Find(path) is { } other) Edit(other);
@@ -370,7 +398,7 @@ public partial class SettingsWindow : Window
 
     private void OnChoose(object sender, RoutedEventArgs e) => ChooseWindow();
     private void OnConfirmLock(object sender, RoutedEventArgs e) => Lock(LockList.SelectedItem as WindowTarget);
-    private void OnLock(object sender, RoutedEventArgs e) => Lock(_windows.Recent);
+    private void OnLock(object sender, RoutedEventArgs e) => Lock(_windows.Observe().Recent);
     private void OnUnlock(object sender, RoutedEventArgs e)
     {
         _windows.Unlock();
@@ -381,6 +409,7 @@ public partial class SettingsWindow : Window
     {
         if (target == null || !_windows.TryLock(target))
         {
+            _windows.Refresh();
             HintLabel.Text = "窗口已不可用，请刷新列表后重选。";
             return;
         }
@@ -422,14 +451,59 @@ public partial class SettingsWindow : Window
         Changed();
     }
 
-    private void OnTemplateDefault(object sender, RoutedEventArgs e) => TemplateBox.Text = ArchivePlan.DefaultTemplate;
+    private string CommittedTemplate => _editing?.FileNameTemplate ?? _settings.FileNameTemplate;
+
+    private void OnTemplateDefault(object sender, RoutedEventArgs e)
+    {
+        TemplateBox.Text = ArchivePlan.DefaultTemplate;
+        WriteTemplate(); // An explicit default is an override, even when the global value matches.
+    }
 
     private void OnTemplate(object sender, TextChangedEventArgs e)
     {
-        if (_loading || !Preview()) return;
+        // The text box owns the draft. Timed saves and captures only see committed values.
+        if (!_loading)
+            Preview();
+    }
+
+    private void OnTemplateKey(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+            CommitTemplate(keepInvalid: true);
+        else if (e.Key == Key.Escape)
+            TemplateBox.Text = CommittedTemplate;
+        else
+            return;
+        e.Handled = true;
+    }
+
+    private void OnTemplateBlur(object sender, KeyboardFocusChangedEventArgs e) => CommitTemplate();
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        CommitTemplate();
+        base.OnClosing(e);
+    }
+
+    private void CommitTemplate(bool keepInvalid = false)
+    {
+        if (_loading || TemplateBox.Text == CommittedTemplate)
+            return;
+        if (Preview())
+            WriteTemplate();
+        else if (!keepInvalid)
+        {
+            TemplateBox.Text = CommittedTemplate;
+            HintLabel.Text = "文件名模板无效，已恢复上次生效的模板。";
+        }
+    }
+
+    private void WriteTemplate()
+    {
         if (_editing == null) _settings.FileNameTemplate = TemplateBox.Text;
         else _editing.FileNameTemplate = TemplateBox.Text;
         Changed();
+        HintLabel.Text = _warning ?? "文件名模板已生效。";
     }
 
     private bool Preview()

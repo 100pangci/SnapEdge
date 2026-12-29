@@ -17,6 +17,7 @@
     <PublishTrimmed>false</PublishTrimmed>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SnapEdge.App.Tests" />
     <RuntimeHostConfigurationOption Include="Switch.System.Windows.Input.Stylus.EnablePointerSupport" Value="true" />
     <Resource Include="Assets\SnapEdge.ico" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
