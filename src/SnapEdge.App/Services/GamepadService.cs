@@ -14,11 +14,13 @@ public sealed class GamepadService
 
     public GamepadService() : this(new XInput()) { }
 
-    internal GamepadService(IPadStateSource source)
+    // A caller driving Poll/Deliver synchronously needs no background reader.
+    internal GamepadService(IPadStateSource? source)
     {
-        _worker = Task.Run(() => PollAsync(new PadPoller(source, TimeProvider.System)));
+        _worker = source is null ? Task.CompletedTask : Task.Run(() => PollAsync(new PadPoller(source, TimeProvider.System)));
     }
 
+    internal PadOptions Options => _options;
     public event Action<string, PadButton, DateTimeOffset>? Triggered;
     public event Action? StatusChanged;
     public PadStatus Status { get; private set; }
@@ -109,7 +111,7 @@ public sealed class GamepadService
     private DispatcherOperation DispatchAsync(PadOptions options, PadPollResult result) =>
         _dispatcher.InvokeAsync(() => Deliver(options, result), DispatcherPriority.Input);
 
-    private void Deliver(PadOptions options, PadPollResult result)
+    internal void Deliver(PadOptions options, PadPollResult result)
     {
         if (_stopping || !ReferenceEquals(_options, options))
             return;

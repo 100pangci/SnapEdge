@@ -29,12 +29,11 @@ public sealed class TrayService : IDisposable
         _menu.Items.Add("退出 SnapEdge", null, (_, _) => exit());
         _menu.Opening += (_, _) =>
         {
-            tracker.Resolve(true);
-            _candidate = tracker.Recent;
+            var snapshot = tracker.Refresh();
+            _candidate = snapshot.Recent;
             current.Enabled = _candidate is not null;
             current.ToolTipText = _candidate?.Label ?? "没有可用窗口";
-            follow.Checked = tracker.Locked is null;
-            SetStatus(tracker.Status);
+            follow.Checked = snapshot.Locked is null;
         };
         _icon = new Forms.NotifyIcon
         {

@@ -10,48 +10,42 @@ namespace SnapEdge.App.Services;
 /// <summary>Selection and path cache belong to the UI thread. Capture workers only validate snapshots.</summary>
 public sealed class WindowTracker : IDisposable
 {
-    private readonly DispatcherTimer _timer;
+    private readonly DispatcherTimer? _timer;
     private readonly WindowSelection _selection;
-    private readonly NativeMethods.WinEventProc _onDestroy;
+    private readonly NativeMethods.WinEventProc? _onDestroy;
+    private readonly Func<(WindowTarget? Foreground, bool IsOwnForeground)> _sample;
     private readonly nint _hook;
     private readonly ConcurrentDictionary<nint, (long Number, uint Pid, long? Created)> _generations = new();
     private readonly Dictionary<(uint Pid, long Created), string> _paths = [];
     private long _nextGeneration;
-    private (WindowTarget? Foreground, WindowTarget? Recent, WindowTarget? Locked, string Status) _published;
+    private WindowSnapshot? _published;
 
     public WindowTracker()
     {
         _selection = new WindowSelection(Validate);
+        _sample = ReadForeground;
         _onDestroy = OnDestroy;
         _hook = NativeMethods.SetWinEventHook(NativeMethods.EventObjectDestroy, NativeMethods.EventObjectDestroy,
             0, _onDestroy, 0, 0, NativeMethods.WinEventSkipOwnProcess);
         _timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
         _timer.Tick += (_, _) => Refresh();
-        Refresh();
         _timer.Start();
     }
 
-    public event Action? Changed;
-    public WindowTarget? Locked => _selection.Locked;
-    public WindowTarget? Recent => _selection.Recent;
-    public WindowTarget? Foreground => _selection.Foreground;
-    public string Status { get; private set; } = "";
-    public string? Failure { get; private set; }
-
-    public bool IsOwnForeground
+    internal WindowTracker(Func<(WindowTarget? Foreground, bool IsOwnForeground)> sample,
+        Func<WindowTarget, WindowAvailability> validate)
     {
-        get
-        {
-            NativeMethods.GetWindowThreadProcessId(NativeMethods.GetForegroundWindow(), out var pid);
-            return pid == Environment.ProcessId;
-        }
+        _sample = sample;
+        _selection = new WindowSelection(validate);
     }
 
-    public WindowTarget? Resolve(bool allowFallback)
+    public event Action<WindowSnapshot>? Changed;
+
+    private (WindowTarget?, bool) ReadForeground()
     {
-        // Always resample at the input edge. Publish changes on the timer to avoid re-entering input.
-        Sample();
-        return _selection.Resolve(allowFallback);
+        var root = NativeMethods.GetAncestor(NativeMethods.GetForegroundWindow(), NativeMethods.GaRoot);
+        NativeMethods.GetWindowThreadProcessId(root, out var pid);
+        return (TrySnapshot(root), pid == Environment.ProcessId);
     }
 
     public bool TryLock(WindowTarget target)
@@ -80,23 +74,27 @@ public sealed class WindowTracker : IDisposable
         return targets;
     }
 
-    private void Refresh()
+    // Explicit refreshes also apply changes to settings or a position deferred during a press.
+    public WindowSnapshot Refresh(bool force = false)
     {
-        Sample();
-        var current = (Foreground, Recent, Locked, Status);
-        if (_published == current)
-            return;
-        _published = current;
-        Changed?.Invoke();
+        var current = Observe();
+        if (force || _published != current)
+        {
+            _published = current;
+            Changed?.Invoke(current);
+        }
+        return current;
     }
 
-    private void Sample()
+    // An input query may update selection history but must never acknowledge a UI notification.
+    public WindowSnapshot Observe()
     {
-        var root = NativeMethods.GetAncestor(NativeMethods.GetForegroundWindow(), NativeMethods.GaRoot);
-        _selection.Sample(TrySnapshot(root));
-        var target = Locked ?? _selection.Resolve(true);
-        Failure = _hook == 0 ? "无法监视窗口销毁，请重新启动 SnapEdge。" :
-            Locked is null ? (target is null ? "没有可用的前台窗口。" : null) :
+        var (foreground, own) = _sample();
+        _selection.Sample(foreground);
+        var locked = _selection.Locked;
+        var target = _selection.Resolve(true);
+        var failure = _onDestroy != null && _hook == 0 ? "无法监视窗口销毁，请重新启动 SnapEdge。" :
+            locked is null ? (target is null ? "没有可用的前台窗口。" : null) :
             _selection.LockState switch
             {
                 WindowAvailability.Temporary => "锁定窗口暂不可用，请恢复后重试。",
@@ -104,13 +102,14 @@ public sealed class WindowTracker : IDisposable
                 _ => null,
             };
 
-        string prefix = Locked is null ? "跟随前台" : _selection.LockState switch
+        string prefix = locked is null ? "跟随前台" : _selection.LockState switch
         {
             WindowAvailability.Temporary => "锁定 · 暂不可用",
             WindowAvailability.Invalid => "锁定失效",
             _ => "已锁定",
         };
-        Status = target is null ? $"{prefix} · {Failure}" : $"{prefix} · {target.Label}";
+        var status = (locked ?? target) is { } display ? $"{prefix} · {display.Label}" : $"{prefix} · {failure}";
+        return new(foreground, _selection.Recent, locked, target, status, failure, own, _selection.LockState);
     }
 
     private WindowTarget? TrySnapshot(nint handle)
@@ -206,7 +205,7 @@ public sealed class WindowTracker : IDisposable
 
     public void Dispose()
     {
-        _timer.Stop();
+        _timer?.Stop();
         if (_hook != 0)
             NativeMethods.UnhookWinEvent(_hook);
         GC.KeepAlive(_onDestroy);
